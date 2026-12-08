@@ -39,7 +39,7 @@ const Account = () => {
   const passwordSectionRef = useRef(null);
   const skipNextUserSyncRef = useRef(false);
 
-  const { user, updateUserSession } = useAuthStore();
+  const { user, updateUserSession, logout } = useAuthStore();
   const { updateUserProfile, updateUserAvatar } = useAdminStore();
   const { addToast } = useToast();
   const { language } = useLanguage();
@@ -527,7 +527,8 @@ const Account = () => {
           email: savedProfile.email,
           username: savedProfile.username,
           phone: savedProfile.phone,
-          password: passwordForm.next
+          password: passwordForm.next,
+          currentPassword: passwordForm.current
         },
         user
       );
@@ -542,7 +543,13 @@ const Account = () => {
         confirmPassword: ''
       }));
       setSaveState({ type: 'success', message: text.saveSuccess });
-      addToast(text.saveSuccess, 'success');
+      addToast(
+        language === 'en'
+          ? 'Password changed. Please sign in again.'
+          : 'تم تغيير كلمة المرور. يرجى تسجيل الدخول مرة أخرى.',
+        'success'
+      );
+      await logout();
     } catch (error) {
       const message = getReadableErrorMessage(error, text.saveError, { language });
       setSaveState({ type: 'error', message });

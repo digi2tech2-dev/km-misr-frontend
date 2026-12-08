@@ -3268,6 +3268,7 @@ const realApi = {
       if (updates.phone !== undefined) body.phone = updates.phone;
       if (updates.username !== undefined) body.username = updates.username;
       if (updates.password !== undefined) body.password = updates.password;
+      if (updates.currentPassword !== undefined) body.currentPassword = updates.currentPassword;
       if (updates.country !== undefined) body.country = updates.country;
       if (updates.currency !== undefined) body.currency = updates.currency;
       if (updates.referralCode !== undefined) body.referralCode = updates.referralCode;
