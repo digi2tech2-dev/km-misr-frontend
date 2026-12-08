@@ -1,3 +1,4 @@
+import { sanitizeAuthUrl } from '../services/sessionSecurity.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
@@ -77,6 +78,9 @@ const Auth = () => {
   const fallbackCountries = useMemo(() => COUNTRY_CATALOG, []);
   const navigate = useNavigate();
   const location = useLocation();
+  // Strip legacy OAuth credentials synchronously before effects can load data.
+  const { search: authSearch, removed: legacyOAuthRejected } = sanitizeAuthUrl(location,
+    typeof window !== 'undefined' ? window.history : null);
   const oauthHandledRef = useRef(false);
   const reduceMotion = useReducedMotion();
   const { dir } = useLanguage();
@@ -100,9 +104,16 @@ const Auth = () => {
   } = useAuthStore();
   const { currencies: systemCurrencies, loadCurrencies } = useSystemStore();
 
+  useEffect(() => {
+    if (legacyOAuthRejected) {
+      navigate(`${location.pathname}${authSearch}`, { replace: true });
+      addToast('رابط الدخول القديم غير صالح. يرجى تسجيل الدخول من جديد.', 'warning');
+    }
+  }, [legacyOAuthRejected, authSearch, location.pathname, navigate, addToast]);
+
   const [isLogin, setIsLogin] = useState(true);
-  const [resetMode, setResetMode] = useState(() => new URLSearchParams(location.search).get('mode') === 'reset-password');
-  const [resetToken, setResetToken] = useState(() => new URLSearchParams(location.search).get('token') || '');
+  const [resetMode, setResetMode] = useState(() => new URLSearchParams(authSearch).get('mode') === 'reset-password');
+  const [resetToken, setResetToken] = useState(() => new URLSearchParams(authSearch).get('mode') === 'reset-password' ? new URLSearchParams(authSearch).get('token') || '' : '');
   const [resetPasswordValue, setResetPasswordValue] = useState('');
   const [resetPasswordConfirmation, setResetPasswordConfirmation] = useState('');
   const [resetPasswordError, setResetPasswordError] = useState('');
@@ -110,7 +121,7 @@ const Auth = () => {
   const [resetSubmitting, setResetSubmitting] = useState(false);
   const [forgotSubmitting, setForgotSubmitting] = useState(false);
   const [showAuthChoice, setShowAuthChoice] = useState(() => {
-    const params = new URLSearchParams(location.search);
+    const params = new URLSearchParams(authSearch);
     return params.get('mode') !== 'signup'
       && params.get('mode') !== 'reset-password'
       && !params.has('token')
@@ -125,11 +136,11 @@ const Auth = () => {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [name, setName] = useState('');
-  const [country, setCountry] = useState(() => new URLSearchParams(location.search).get('country') || 'US');
-  const [phoneCountry, setPhoneCountry] = useState(() => new URLSearchParams(location.search).get('phoneCountry') || 'EG');
+  const [country, setCountry] = useState(() => new URLSearchParams(authSearch).get('country') || 'US');
+  const [phoneCountry, setPhoneCountry] = useState(() => new URLSearchParams(authSearch).get('phoneCountry') || 'EG');
   const [phone, setPhone] = useState('');
-  const [currency, setCurrency] = useState(() => new URLSearchParams(location.search).get('currency') || 'USD');
-  const [referralCode, setReferralCode] = useState(() => readReferralCodeFromSearch(location.search) || readReferralBridge());
+  const [currency, setCurrency] = useState(() => new URLSearchParams(authSearch).get('currency') || 'USD');
+  const [referralCode, setReferralCode] = useState(() => readReferralCodeFromSearch(authSearch) || readReferralBridge());
   const [countries] = useState(COUNTRY_CATALOG);
   const [errors, setErrors] = useState({});
   const [forgotModalOpen, setForgotModalOpen] = useState(false);
@@ -140,13 +151,9 @@ const Auth = () => {
   const [twoFactorCode, setTwoFactorCode] = useState('');
   const [googleSetupPending, setGoogleSetupPending] = useState(() => (
     typeof window !== 'undefined'
-    && normalizeAccountStatus(new URLSearchParams(window.location.search).get('status')) === 'profile_completion_required'
+    && normalizeAccountStatus(new URLSearchParams(authSearch).get('status')) === 'profile_completion_required'
   ));
-  const [googleCompletionToken, setGoogleCompletionToken] = useState(() => (
-    typeof window === 'undefined'
-      ? ''
-      : (new URLSearchParams(window.location.search).get('completionToken') || '')
-  ));
+  const [googleCompletionToken, setGoogleCompletionToken] = useState('');
 
 const countryOptions = useMemo(() => {
     const source = countries.length ? countries : fallbackCountries;
@@ -191,9 +198,9 @@ const countryOptions = useMemo(() => {
   }, [loadCurrencies]);
 
   useEffect(() => {
-    const params = new URLSearchParams(location.search);
+    const params = new URLSearchParams(authSearch);
     const mode = String(params.get('mode') || '').toLowerCase();
-    const codeFromLink = readReferralCodeFromSearch(location.search);
+    const codeFromLink = readReferralCodeFromSearch(authSearch);
 
     if (codeFromLink) {
       setReferralCode(codeFromLink);
@@ -229,24 +236,12 @@ const countryOptions = useMemo(() => {
       return;
     }
 
-    if (normalizeAccountStatus(params.get('status')) === 'profile_completion_required') {
-      setGoogleSetupPending(true);
-      setGoogleCompletionToken(params.get('completionToken') || '');
-      setIsLogin(false);
-      setRegisterStep(2);
-      setShowAuthChoice(false);
-      setCountry(params.get('country') || user?.country || 'US');
-      setPhoneCountry(params.get('phoneCountry') || user?.country || 'EG');
-      setCurrency(params.get('currency') || user?.currency || 'USD');
-      setEmail(user?.email || '');
-      return;
-    }
 
     if (params.has('token') || params.has('status') || params.has('completionToken')) {
       setResetMode(false);
       setShowAuthChoice(false);
     }
-  }, [location.search]);
+  }, [authSearch]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -275,8 +270,8 @@ const countryOptions = useMemo(() => {
   }, [availableCurrencyOptions]);
 
   useEffect(() => {
-    if (location.search.includes('token=')) return;
-    if (location.search.includes('status=')) return;
+    if (authSearch.includes('token=')) return;
+    if (authSearch.includes('status=')) return;
 
     const normalizedStatus = normalizeAccountStatus(user?.status || blockedStatus);
     const blockedRoute = getAccountAccessRoute(normalizedStatus);
@@ -291,44 +286,28 @@ const countryOptions = useMemo(() => {
     if (isAuthenticated && user) {
       navigate(getDefaultRouteForRole(user?.role), { replace: true });
     }
-  }, [blockedStatus, googleSetupPending, isAuthenticated, location.search, navigate, user]);
+  }, [blockedStatus, googleSetupPending, isAuthenticated, authSearch, navigate, user]);
 
   useEffect(() => {
-    const params = new URLSearchParams(location.search);
+    const params = new URLSearchParams(authSearch);
     if (params.get('mode') === 'reset-password') return;
-    if (
-      normalizeAccountStatus(params.get('status')) === 'profile_completion_required'
-      && !params.get('completionToken')
-    ) return;
-    const token = params.get('token');
-    if (String(params.get('status') || '').toUpperCase() === 'TWO_FACTOR_REQUIRED') {
-      if (oauthHandledRef.current) return;
-      oauthHandledRef.current = true;
-      const tempToken = params.get('tempToken') || params.get('twoFactorToken');
-      if (tempToken) {
-        setIsLogin(true);
-        setShowAuthChoice(false);
-        setTwoFactorChallenge({
-          requires2FA: true,
-          tempToken,
-          twoFactorToken: tempToken,
-          email: params.get('email') || null,
-        });
-      } else {
-        addToast('جلسة التحقق غير مكتملة. سجّل الدخول مرة أخرى.', 'error');
-      }
-      return;
-    }
-    const callbackStatus = normalizeAccountStatus(params.get('status'));
-    if ((!token && !callbackStatus) || oauthHandledRef.current) return;
+    if (legacyOAuthRejected || !params.get('status') || oauthHandledRef.current) return;
 
     oauthHandledRef.current = true;
-
     const handleGoogleCallback = async () => {
       const result = await loginWithGoogle();
+      if (result?.requires2FA) {
+        setIsLogin(true);
+        setShowAuthChoice(false);
+        setTwoFactorChallenge({ requires2FA: true, tempToken: result.tempToken || result.twoFactorToken,
+          twoFactorToken: result.tempToken || result.twoFactorToken, email: result.email || null });
+        navigate('/auth?method=email', { replace: true });
+        return;
+      }
+
 
       if (result?.status === 'profile_completion_required' || result?.completionToken) {
-        setGoogleCompletionToken(result?.completionToken || params.get('completionToken') || '');
+        setGoogleCompletionToken(result?.completionToken || '');
         setGoogleSetupPending(true);
         setIsLogin(false);
         setRegisterStep(2);
@@ -379,7 +358,7 @@ const countryOptions = useMemo(() => {
     };
 
     handleGoogleCallback();
-  }, [addToast, dir, location.search, loginWithGoogle, navigate, t]);
+  }, [addToast, dir, authSearch, loginWithGoogle, navigate, t]);
 
   const validateForm = () => {
     const nextErrors = {};
@@ -1218,7 +1197,7 @@ const countryOptions = useMemo(() => {
                       className={styles.authInput}
                       prefix={<TicketCheck className="h-4 w-4" />}
                     />
-                    {readReferralCodeFromSearch(location.search) && referralCode ? (
+                    {readReferralCodeFromSearch(authSearch) && referralCode ? (
                       <p className="-mt-2 flex items-center gap-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
                         <TicketCheck className="h-3.5 w-3.5" />
                         {dir === 'rtl' ? 'تمت إضافة كود الدعوة تلقائيًا من الرابط.' : 'The invitation code was added automatically from the link.'}

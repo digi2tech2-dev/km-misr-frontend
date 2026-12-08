@@ -11,6 +11,8 @@
  */
 
 import axios from 'axios';
+import { sanitizeAuthUrl, revokeAndClearSession, markLocalLogout, clearLocalLogout, wasLocallyLoggedOut } from './sessionSecurity.js';
+import { createSessionRefresh, readSessionClaims as tokenPayload } from './sessionRefresh.js';
 import { devLogger } from '../utils/devLogger';
 import { getWalletBalanceSummary } from '../utils/money';
 import { isSiteWalletPaymentMethod, normalizePaymentGroups } from '../utils/paymentSettings';
@@ -32,8 +34,10 @@ import { unregisterNativePush } from './nativePush';
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000/api';
 
 const http = axios.create({
+  withCredentials: true,
   baseURL: API_BASE,
   timeout: 180_000,
+  headers: { 'X-KM-CSRF': '1' },
   // NOTE: Do NOT set a default Content-Type here.
   // Axios auto-sets 'application/json' for object bodies and
   // 'multipart/form-data; boundary=…' for FormData bodies.
@@ -193,6 +197,8 @@ const writeAuthState = (nextState) => {
 
   if (typeof window === 'undefined' || !window.localStorage) return;
 
+  delete nextRoot.state.refreshToken;
+  delete nextRoot.state.refresh_token;
   try {
     window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(nextRoot));
   } catch {
@@ -201,22 +207,35 @@ const writeAuthState = (nextState) => {
 };
 
 const getStoredToken = () => String(getStoredAuthState()?.token || '').trim() || null;
-const getStoredRefreshToken = () => {
-  return getStoredAuthState()?.refreshToken || null;
+let refreshTimer;
+let sessionGeneration = 0;
+let sessionEnding = false;
+const scheduleRefresh = token => {
+  clearTimeout(refreshTimer);
+  const claims = tokenPayload(token);
+  if (claims.sessionVersion !== 1) return;
+  refreshTimer = setTimeout(() => {
+    refreshSessionOnce().catch(error => {
+      if (error?.response?.status === 401) forceLogoutAndRedirect();
+      else refreshTimer = setTimeout(() => scheduleRefresh(getStoredToken()), 30000);
+    });
+  }, Math.max(1000, claims.exp * 1000 - Date.now() - 60000));
 };
-
-const setStoredAuthTokens = (token, refreshToken) => {
-  writeAuthState({
-    token: token || null,
-    isAuthenticated: Boolean(token),
-    refreshToken: refreshToken || null,
-  });
+const setStoredAuthTokens = (token, { login = false } = {}) => {
+  if (login) clearLocalLogout();
+  else if (wasLocallyLoggedOut()) return;
+  sessionEnding = false;
+  isForceLogoutInProgress = false;
+  writeAuthState({ token: token || null, isAuthenticated: Boolean(token) });
+  scheduleRefresh(token);
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('auth:token-refreshed', { detail: { token } }));
 };
 
 const clearStoredSession = () => {
   if (typeof window === 'undefined' || !window.localStorage) return;
 
   try {
+    clearTimeout(refreshTimer);
     window.localStorage.removeItem(AUTH_STORAGE_KEY);
   } catch {
     // Ignore storage failures.
@@ -257,6 +276,8 @@ const isPublicAuthRequest = (url = '') => {
     || value.includes('/auth/register')
     || value.includes('/auth/google')
     || value.includes('/auth/verify-2fa')
+    || value.includes('/auth/logout')
+    || value.includes('/auth/csrf')
     || value.includes(REFRESH_ENDPOINT)
   );
 };
@@ -295,28 +316,53 @@ const wrapHttpError = (error) => {
   return wrapped;
 };
 
-const requestTokenRefresh = async (refreshToken) => {
+let activeRefreshRequest = null;
+const requestSessionCsrf = async (token) => {
+  const response = await axios.post(`${API_BASE}/auth/csrf`, {}, {
+    withCredentials: true, timeout: 20000,
+    headers: { 'X-KM-CSRF': '1', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  });
+  const csrf = response?.data?.data?.csrfToken;
+  if (!csrf) throw new Error('Session verification failed.');
+  return csrf;
+};
+const performTokenRefresh = async (operationId) => {
+  if (sessionEnding || wasLocallyLoggedOut()) throw new Error('Session ended');
+  const generation = sessionGeneration;
+  const csrf = await requestSessionCsrf(getStoredToken());
+  if (sessionEnding || wasLocallyLoggedOut() || generation !== sessionGeneration) throw new Error("Session ended");
   const res = await axios.post(
     `${API_BASE}${REFRESH_ENDPOINT}`,
-    { refreshToken },
+    {},
     {
       timeout: 180_000,
-      headers: { 'Content-Type': 'application/json' },
+      withCredentials: true,
+      headers: { 'Content-Type': 'application/json', 'X-KM-CSRF': csrf, 'X-KM-Refresh-Id': operationId },
     }
   );
   const payload = res?.data?.data ?? res?.data ?? {};
   const nextAccessToken = payload?.token || payload?.accessToken;
-  const nextRefreshToken = payload?.refreshToken ?? payload?.refresh_token ?? refreshToken;
+
 
   if (!nextAccessToken) {
     throw new Error('Unable to refresh session');
   }
 
-  setStoredAuthTokens(nextAccessToken, nextRefreshToken);
+  if (wasLocallyLoggedOut() || generation !== sessionGeneration) throw new Error("Session ended");
+  setStoredAuthTokens(nextAccessToken);
   return nextAccessToken;
 };
 
-let refreshUnsupported = false;
+const requestTokenRefresh = (operationId) => {
+  activeRefreshRequest = performTokenRefresh(operationId).finally(() => { activeRefreshRequest = null; });
+  return activeRefreshRequest;
+};
+
+const refreshSessionOnce = createSessionRefresh({
+  request: requestTokenRefresh, readToken: getStoredToken,
+  onReuse: token => { if (!sessionEnding) setStoredAuthTokens(token); },
+  locks: typeof navigator !== 'undefined' ? navigator.locks : null,
+});
 
 let refreshInFlight = null;
 let refreshQueue = [];
@@ -365,8 +411,7 @@ http.interceptors.response.use(
     }
 
     if (unauthorized && !skipAuthHandling) {
-      const refreshToken = getStoredRefreshToken();
-      const canRetryWithRefresh = !refreshUnsupported && Boolean(refreshToken) && !originalRequest._retryWithRefresh;
+      const canRetryWithRefresh = tokenPayload(getStoredToken() || "").sessionVersion === 1 && !originalRequest._retryWithRefresh;
 
       if (canRetryWithRefresh) {
         originalRequest._retryWithRefresh = true;
@@ -377,7 +422,7 @@ http.interceptors.response.use(
           });
         }
 
-        refreshInFlight = requestTokenRefresh(refreshToken)
+        refreshInFlight = refreshSessionOnce()
           .then((nextAccessToken) => {
             flushRefreshQueue(null, nextAccessToken);
             return nextAccessToken;
@@ -399,10 +444,7 @@ http.interceptors.response.use(
           return http(originalRequest);
         } catch (refreshError) {
           const refreshStatus = Number(refreshError?.response?.status || refreshError?.status || 0);
-          if (refreshStatus === 404) {
-            refreshUnsupported = true;
-          }
-          forceLogoutAndRedirect(SESSION_EXPIRED_REASON);
+          if (refreshStatus === 401) forceLogoutAndRedirect(SESSION_EXPIRED_REASON);
           return Promise.reject(wrapHttpError(refreshError));
         }
       }
@@ -1977,9 +2019,8 @@ const realApi = {
       }
       const user = normaliseUser(data.user);
       const token = data.token || data.accessToken || null;
-      const refreshToken = data.refreshToken ?? data.refresh_token ?? null;
       // Persist tokens for subsequent requests
-      setStoredAuthTokens(token, refreshToken);
+      setStoredAuthTokens(token, { login: true });
       return { user, token };
     },
 
@@ -1991,8 +2032,7 @@ const realApi = {
       const data = unwrap(res);
       const user = normaliseUser(data.user);
       const token = data.token || data.accessToken || null;
-      const refreshToken = data.refreshToken ?? data.refresh_token ?? null;
-      setStoredAuthTokens(token, refreshToken);
+      setStoredAuthTokens(token, { login: true });
       return { user, token };
     },
 
@@ -2016,6 +2056,9 @@ const realApi = {
     },
 
     loginWithGoogle: async () => {
+      if (sanitizeAuthUrl(window.location, window.history).removed) {
+        throw new Error('This old sign-in link is no longer supported. Please sign in again.');
+      }
       if (isAndroidNativeApp() && isNativeGoogleAuthAvailable()) {
         const nativeIdentity = await signInWithNativeGoogle();
         const referralCode = readReferralCodeFromSearch(window.location.search) || readReferralBridge();
@@ -2060,73 +2103,33 @@ const realApi = {
             canAccessApp: false,
           };
         }
-        if (token) setStoredAuthTokens(token, data?.refreshToken ?? null);
+        if (token) setStoredAuthTokens(token, { login: true });
         return { user, token, status: normalizeAccountStatus(data?.status || 'LOGIN_COMPLETE') };
       }
 
-      // Google OAuth uses redirect flow — open the BE endpoint in the browser.
-      // The BE redirects back either with ?token= or ?status=pending.
-      // This method is called from FE after capturing the token from the redirect.
-      // We keep it compatible by parsing the token from the current URL if present.
       const params = new URLSearchParams(window.location.search);
-      const rawCallbackStatus = String(params.get('status') || '').trim().toUpperCase();
-      if (rawCallbackStatus === 'TWO_FACTOR_REQUIRED') {
-        const tempToken = params.get('tempToken') || params.get('twoFactorToken');
-        if (!tempToken) throw new Error('The two-factor sign-in session is missing. Please sign in again.');
-        return {
-          requires2FA: true,
-          tempToken,
-          twoFactorToken: tempToken,
-          email: params.get('email') || null,
-        };
+      if (params.get('status') === 'OAUTH_READY') {
+        const response = await http.post('/auth/google/result', {}, { headers: { 'X-KM-CSRF': '1' } });
+        const result = unwrap(response);
+        window.history.replaceState({}, '', window.location.pathname);
+        if (result.requires2FA) return result;
+        if (result.status === 'pending') return { user: null, token: null, status: 'pending',
+          redirectTo: getAccountAccessRoute('pending'), canAccessApp: false };
+        return { ...result, status: normalizeAccountStatus(result.status),
+          country: result.user?.country, currency: result.user?.currency };
       }
-      const callbackStatus = normalizeAccountStatus(rawCallbackStatus);
-      const completionToken = params.get('completionToken') || params.get('completion_token');
-      if (rawCallbackStatus === 'OAUTH_ERROR') {
-        throw new Error('Google authentication failed. Please try again.');
-      }
-
-      if (callbackStatus === 'profile_completion_required' && completionToken) {
-        return {
-          user: null,
-          token: null,
-          completionToken,
-          status: 'profile_completion_required',
-          callbackStatus: 'PROFILE_COMPLETION_REQUIRED',
-          country: params.get('country') || '',
-          currency: params.get('currency') || '',
-          redirectTo: '/auth?status=PROFILE_COMPLETION_REQUIRED',
-          canAccessApp: false,
-        };
-      }
-
-      if (callbackStatus && callbackStatus !== 'approved' && !params.get('token')) {
-        return {
-          user: null,
-          token: null,
-          status: callbackStatus,
-          redirectTo: getAccountAccessRoute(callbackStatus),
-          canAccessApp: false,
-        };
-      }
-
-      const token = params.get('token');
-      if (!token) {
-        // Initiate the redirect
-        const referralCode = readReferralCodeFromSearch(window.location.search) || readReferralBridge();
-        const signupIntent = window.sessionStorage?.getItem('auth:google-signup-intent') === '1';
-        const googleParams = new URLSearchParams();
-        googleParams.set('intent', signupIntent ? 'signup' : 'login');
-        if (referralCode) googleParams.set('referralCode', referralCode);
-        window.location.href = `${API_BASE}/auth/google?${googleParams.toString()}`;
-        // Return a promise that never resolves (page will redirect)
-        return new Promise(() => { });
-      }
-      // Token captured from callback redirect — fetch profile
-      setStoredAuthTokens(token, null);
-      const res = await http.get('/users/me');
-      const user = normaliseUser(unwrap(res));
-      return { user, token, status: 'login_complete', callbackStatus: rawCallbackStatus || 'LOGIN_COMPLETE' };
+      const callbackStatus = String(params.get('status') || '').trim().toUpperCase();
+      if (callbackStatus === 'OAUTH_ERROR') throw new Error('Google authentication failed. Please try again.');
+      if (['PENDING', 'REJECTED'].includes(callbackStatus)) return {
+        user: null, token: null, status: normalizeAccountStatus(callbackStatus),
+        redirectTo: getAccountAccessRoute(callbackStatus), canAccessApp: false,
+      };
+      const referralCode = readReferralCodeFromSearch(window.location.search) || readReferralBridge();
+      const signupIntent = window.sessionStorage?.getItem('auth:google-signup-intent') === '1';
+      const googleParams = new URLSearchParams({ intent: signupIntent ? 'signup' : 'login' });
+      if (referralCode) googleParams.set('referralCode', referralCode);
+      window.location.href = `${API_BASE}/auth/google?${googleParams}`;
+      return new Promise(() => {});
     },
 
     completeGoogleProfile: async ({ completionToken, country, currency, phone }) => {
@@ -2148,8 +2151,7 @@ const realApi = {
       }
       const user = normaliseUser(data.user);
       const token = data.token || data.accessToken || null;
-      const refreshToken = data.refreshToken ?? data.refresh_token ?? null;
-      if (token) setStoredAuthTokens(token, refreshToken);
+      if (token) setStoredAuthTokens(token, { login: true });
       return { user, token, status: normalizeAccountStatus(data.status || 'LOGIN_COMPLETE') };
     },
 
@@ -2197,8 +2199,7 @@ const realApi = {
       const data = unwrap(res);
       const user = normaliseUser(data.user);
       const token = data.token || data.accessToken || null;
-      const refreshToken = data.refreshToken ?? data.refresh_token ?? null;
-      if (token) setStoredAuthTokens(token, refreshToken);
+      if (token) setStoredAuthTokens(token, { login: true });
       return { user, token };
     },
 
@@ -2213,23 +2214,31 @@ const realApi = {
     },
 
     refreshSession: async () => {
-      const refreshToken = getStoredRefreshToken();
-      if (!refreshToken) return null;
-
+      if (wasLocallyLoggedOut()) return null;
+      const existing = getStoredToken();
+      const claims = tokenPayload(existing || '');
+      if (existing && claims.exp * 1000 > Date.now() + 60000) {
+        scheduleRefresh(existing);
+        return { token: existing };
+      }
+      // Legacy access tokens retain their original expiry and cannot obtain refresh.
+      if (existing && claims.sessionVersion !== 1) return null;
       try {
-        const token = await requestTokenRefresh(refreshToken);
+        const token = await refreshSessionOnce();
         return { token };
-      } catch {
-        return null;
+      } catch (error) {
+        if (error?.response?.status === 401) forceLogoutAndRedirect();
+        throw error;
       }
     },
 
-    logout: async () => {
-      const logoutToken = getStoredToken();
-      await Promise.allSettled([
-        isAdmin() && logoutToken && http.delete('/auth/sessions/current', {
-          headers: { Authorization: 'Bearer ' + logoutToken },
-        }),
+    logout: async ({ token: suppliedToken } = {}) => {
+      const logoutToken = suppliedToken || getStoredToken();
+      markLocalLogout();
+      sessionEnding = true;
+      sessionGeneration++;
+      clearTimeout(refreshTimer);
+      void Promise.allSettled([
         unregisterNativePush({
           unregisterToken: (token) => http.delete('/me/devices/push', {
             data: { token },
@@ -2238,8 +2247,16 @@ const realApi = {
         }),
         clearNativeGoogleCredentialState(),
       ]);
-      clearStoredSession();
-      return { success: true };
+      return revokeAndClearSession({
+        clear: clearStoredSession,
+        revoke: async () => {
+          if (refreshInFlight) await refreshInFlight.catch(() => {});
+          if (activeRefreshRequest) await activeRefreshRequest.catch(() => {});
+          const csrf = await requestSessionCsrf(logoutToken);
+          await axios.post(`${API_BASE}/auth/logout`, {}, { withCredentials: true, timeout: 20000,
+            headers: { 'X-KM-CSRF': csrf, ...(logoutToken ? { Authorization: `Bearer ${logoutToken}` } : {}) } });
+        },
+      });
     },
   },
 

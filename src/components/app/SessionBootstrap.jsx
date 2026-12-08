@@ -1,6 +1,8 @@
 import { useEffect } from 'react';
 import useAuthStore from '../../store/useAuthStore';
 import apiClient from '../../services/client';
+import { useToast } from '../ui/Toast';
+import { LOCAL_LOGOUT_KEY } from '../../services/sessionSecurity.js';
 
 const AUTH_FORCE_LOGOUT_EVENT = 'auth:force-logout';
 const PAYMENT_SETTINGS_BROADCAST_CHANNEL = 'payment-settings-updates';
@@ -96,11 +98,44 @@ const stopPaymentSettingsPolling = () => {
 };
 
 const SessionBootstrap = () => {
+  const { addToast } = useToast();
+  const logoutResult = useAuthStore(state => state.logoutResult);
+  useEffect(() => {
+    if (logoutResult?.serverRevoked === false) {
+      addToast(useAuthStore.getState().error, 'warning');
+    }
+  }, [logoutResult, addToast]);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
   const token = useAuthStore((state) => state.token);
   const userId = useAuthStore((state) => state.user?.id);
   const userRole = useAuthStore((state) => String(state.user?.role || '').toLowerCase());
   const logout = useAuthStore((state) => state.logout);
+
+  useEffect(() => {
+    const updateToken = event => {
+      const nextToken = event.detail?.token;
+      if (nextToken) useAuthStore.setState({ token: nextToken, isAuthenticated: true });
+    };
+    window.addEventListener('auth:token-refreshed', updateToken);
+    void runSilently(async () => {
+      try {
+        const result = await apiClient.auth.refreshSession?.();
+        if (result?.token) {
+          useAuthStore.setState({ token: result.token, isAuthenticated: true });
+          if (useAuthStore.getState().user) {
+            useAuthStore.setState({ isSessionRestoring: false });
+            await useAuthStore.getState().refreshProfile?.({ force: true });
+          } else {
+            const profile = await apiClient.auth.getProfile();
+            useAuthStore.setState({ user: profile });
+          }
+        }
+      } finally {
+        useAuthStore.setState({ isSessionRestoring: false });
+      }
+    });
+    return () => window.removeEventListener('auth:token-refreshed', updateToken);
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -111,7 +146,16 @@ const SessionBootstrap = () => {
     };
 
     window.addEventListener(AUTH_FORCE_LOGOUT_EVENT, handler);
-    return () => window.removeEventListener(AUTH_FORCE_LOGOUT_EVENT, handler);
+    const localLogout = event => {
+      if (event.key === LOCAL_LOGOUT_KEY && event.newValue === '1') {
+        useAuthStore.setState({ user: null, token: null, isAuthenticated: false });
+      }
+    };
+    window.addEventListener('storage', localLogout);
+    return () => {
+      window.removeEventListener(AUTH_FORCE_LOGOUT_EVENT, handler);
+      window.removeEventListener('storage', localLogout);
+    };
   }, [logout]);
 
   useEffect(() => {
@@ -121,10 +165,6 @@ const SessionBootstrap = () => {
     let idleHandle = null;
 
     const syncSession = async () => {
-      await runSilently(async () => {
-        await apiClient.auth.refreshSession?.();
-      });
-
       if (cancelled) return;
 
       await runSilently(async () => {
