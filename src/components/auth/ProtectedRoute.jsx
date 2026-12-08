@@ -23,10 +23,12 @@ const AccessDeniedFallback = () => (
 );
 
 const ProtectedRoute = ({ children, roles = [], permission = null }) => {
-  const { user, isAuthenticated, blockedStatus } = useAuthStore();
+  const { user, isAuthenticated, blockedStatus, isSessionRestoring } = useAuthStore();
   const location = useLocation();
   const normalizedStatus = normalizeAccountStatus(user?.status || blockedStatus);
   const blockedRoute = getAccountAccessRoute(normalizedStatus);
+
+  if (isSessionRestoring) return null;
 
   if (!isAuthenticated && blockedRoute) {
     return <Navigate to={blockedRoute} state={{ from: location }} replace />;

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import apiClient from '../services/client';
+import { markLocalLogout } from '../services/sessionSecurity.js';
 import {
   getAccountAccessRoute,
   inferBlockedStatusFromError,
@@ -30,7 +31,11 @@ const readStoredAuthState = () => {
   try {
     const raw = window.localStorage.getItem(AUTH_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : {};
-    return parsed?.state || {};
+    const state = parsed?.state || {};
+    delete state.refreshToken;
+    delete state.refresh_token;
+    window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ ...parsed, state }));
+    return state;
   } catch {
     return {};
   }
@@ -43,6 +48,8 @@ const writeStoredAuthState = (nextState = {}) => {
     const raw = window.localStorage.getItem(AUTH_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : {};
     const currentState = parsed?.state || {};
+    delete currentState.refreshToken;
+    delete currentState.refresh_token;
     window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ state: { ...currentState, ...nextState } }));
   } catch {
     // Best-effort only.
@@ -166,6 +173,8 @@ const withCanonicalWalletFields = (user) => {
   const persistedAuthUser = pickPersistedUser(persistedAuthState.user);
 
 const useAuthStore = create((set, get) => ({
+    isSessionRestoring: true,
+    logoutResult: null,
     user: persistedAuthUser,
     token: persistedAuthState.token || null,
     isAuthenticated: Boolean(persistedAuthState.token),
@@ -593,9 +602,11 @@ const useAuthStore = create((set, get) => ({
 
       logout: async () => {
         profileRefreshRequest = null;
+        markLocalLogout();
         // Start native cleanup while the bearer token is still available, but do
         // not let network or plugin work delay the local logout state transition.
-        Promise.resolve(apiClient.auth.logout?.()).catch(() => {});
+        const logoutRequest = Promise.resolve(apiClient.auth.logout?.({ token: get().token }));
+        set({ logoutResult: null });
         set({
           user: null,
           token: null,
@@ -607,6 +618,17 @@ const useAuthStore = create((set, get) => ({
           profileLastLoadedAt: 0,
         });
         clearStoredAuthState();
+        let result;
+        try {
+          result = await logoutRequest;
+        } catch (error) {
+          result = { success: false, localLogout: true, serverRevoked: false,
+            code: 'SERVER_REVOCATION_FAILED', error: error?.message || 'Server session revocation failed.' };
+        }
+        if (result?.success !== true && !get().isAuthenticated) {
+          set({ logoutResult: result, error: 'تم تسجيل الخروج من هذا الجهاز، لكن تعذر تأكيد إبطال الجلسة على السيرفر. تحقق من الاتصال وأعد المحاولة.' });
+        }
+        return result;
       },
 
       updateUserSession: (updates) => {
