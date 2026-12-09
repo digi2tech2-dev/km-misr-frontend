@@ -2112,6 +2112,9 @@ const realApi = {
         const response = await http.post('/auth/google/result', {}, { headers: { 'X-KM-CSRF': '1' } });
         const result = unwrap(response);
         window.history.replaceState({}, '', window.location.pathname);
+        // The backend now issues customer Google sessions without OTP. Start the
+        // normal refresh lifecycle as soon as that one-time OAuth result is consumed.
+        if (result.token) setStoredAuthTokens(result.token, { login: true });
         if (result.requires2FA) return result;
         if (result.status === 'pending') return { user: null, token: null, status: 'pending',
           redirectTo: getAccountAccessRoute('pending'), canAccessApp: false };
