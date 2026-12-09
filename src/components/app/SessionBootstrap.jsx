@@ -1,7 +1,6 @@
 import { useEffect } from 'react';
 import useAuthStore from '../../store/useAuthStore';
 import apiClient from '../../services/client';
-import { useToast } from '../ui/Toast';
 import { LOCAL_LOGOUT_KEY } from '../../services/sessionSecurity.js';
 
 const AUTH_FORCE_LOGOUT_EVENT = 'auth:force-logout';
@@ -98,13 +97,6 @@ const stopPaymentSettingsPolling = () => {
 };
 
 const SessionBootstrap = () => {
-  const { addToast } = useToast();
-  const logoutResult = useAuthStore(state => state.logoutResult);
-  useEffect(() => {
-    if (logoutResult?.serverRevoked === false) {
-      addToast(useAuthStore.getState().error, 'warning');
-    }
-  }, [logoutResult, addToast]);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
   const token = useAuthStore((state) => state.token);
   const userId = useAuthStore((state) => state.user?.id);
