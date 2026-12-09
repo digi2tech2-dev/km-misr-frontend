@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useRef, useState } from 'react';
 import { X, CheckCircle2, CircleX, AlertTriangle, Info } from 'lucide-react';
 import { cn } from './Button';
 import { useLanguage } from '../../context/LanguageContext';
@@ -11,16 +11,27 @@ export const useToast = () => useContext(ToastContext);
 export const ToastProvider = ({ children }) => {
   const [toasts, setToasts] = useState([]);
   const { language } = useLanguage();
+  const toastSequence = useRef(0);
+  const activeToastKeys = useRef(new Map());
 
   const addToast = (message, type = 'info', options = {}) => {
-    const id = Date.now();
     const readableMessage = getToastMessage(message, type, { ...options, language });
+    const key = `${type}:${String(readableMessage)}`;
+    const existingId = activeToastKeys.current.get(key);
+    if (existingId !== undefined) return existingId;
+
+    const id = ++toastSequence.current;
+    activeToastKeys.current.set(key, id);
     setToasts((prev) => [...prev, { id, message: readableMessage, type }]);
     setTimeout(() => removeToast(id), 3000);
+    return id;
   };
 
   const removeToast = (id) => {
     setToasts((prev) => prev.filter((toast) => toast.id !== id));
+    for (const [key, activeId] of activeToastKeys.current) {
+      if (activeId === id) activeToastKeys.current.delete(key);
+    }
   };
 
   return (
